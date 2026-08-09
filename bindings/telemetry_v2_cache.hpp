@@ -1,0 +1,241 @@
+#pragma once
+
+// Pose-only telemetry snapshot cache.
+//
+// The Enterprise callback delivers one JSON payload containing Head and the two
+// controllers.  This cache builds a complete frame in a local object and only
+// publishes it after construction under one mutex.  Python therefore never
+// combines three independently changing legacy caches.
+
+#include <algorithm>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <utility>
+
+#include <nlohmann/json.hpp>
+#include <pybind11/pybind11.h>
+
+namespace pico_telemetry_v2 {
+
+using json = nlohmann::json;
+
+inline int64_t read_timestamp_ns(const json& object,
+                                 const char* primary,
+                                 const char* secondary = nullptr) {
+    const char* keys[2] = {primary, secondary};
+    for (const char* key : keys) {
+        if (key == nullptr || !object.contains(key)) {
+            continue;
+        }
+        const auto& value = object[key];
+        try {
+            if (value.is_number_integer()) {
+                return value.get<int64_t>();
+            }
+            if (value.is_number_unsigned()) {
+                return static_cast<int64_t>(value.get<uint64_t>());
+            }
+            if (value.is_number_float()) {
+                return static_cast<int64_t>(value.get<double>());
+            }
+            if (value.is_string()) {
+                return static_cast<int64_t>(std::stoll(value.get<std::string>()));
+            }
+        } catch (...) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+inline int64_t device_pose_timestamp_ns(const json& device) {
+    return read_timestamp_ns(device, "pose_timestamp_ns", "poseTimeStampNs") > 0
+               ? read_timestamp_ns(device, "pose_timestamp_ns", "poseTimeStampNs")
+               : read_timestamp_ns(device, "timeStampNs", "timestamp_ns");
+}
+
+inline json pose_device(const json& device,
+                        int64_t timestamp_ns,
+                        const char* source = "enterprise_pose") {
+    json result = json::object();
+    result["pose"] = device.value("pose", "0,0,0,0,0,0,1");
+    result["pose_timestamp_ns"] = timestamp_ns;
+    result["pose_source"] = source;
+    result["pose_confidence"] = device.value("hasPose", true) ? 1.0 : 0.0;
+    result["pose_error"] = device.value("poseError", 0.0);
+    return result;
+}
+
+class Cache {
+public:
+    bool update(const json& root,
+                int64_t host_receive_timestamp_ns = 0,
+                std::size_t payload_size_bytes = 0) {
+        json frame;
+
+        // A future producer may already provide telemetry_v2. Keep it intact,
+        // while ensuring the metadata needed by the recorder is present.
+        const auto telemetry = root.find("telemetry_v2");
+        if (telemetry != root.end() && telemetry->is_object() &&
+            telemetry->value("schema_version", 0) == 2) {
+            frame = *telemetry;
+            normalize_metadata(frame);
+            frame["host_receive_timestamp_ns"] = host_receive_timestamp_ns;
+            frame["payload_size_bytes"] = payload_size_bytes;
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++sample_sequence_;
+            frame["client_boot_id"] = boot_id_for(frame.value("client_monotonic_ns", 0));
+            frame["sample_sequence"] = sample_sequence_;
+            frame_ = std::move(frame);
+            return true;
+        }
+
+        // Current Enterprise payload: Head + Controller.{left,right}.
+        const auto controller_it = root.find("Controller");
+        if (controller_it == root.end() || !controller_it->is_object()) {
+            return false;
+        }
+        const auto& controller = *controller_it;
+
+        const json empty = json::object();
+        const json& left = controller.value("left", empty);
+        const json& right = controller.value("right", empty);
+        const auto head_it = root.find("Head");
+        const json& head = head_it != root.end() && head_it->is_object() ? *head_it : empty;
+
+        const int64_t left_ts = device_pose_timestamp_ns(left);
+        const int64_t right_ts = device_pose_timestamp_ns(right);
+        const int64_t head_ts = device_pose_timestamp_ns(head);
+        const int64_t packet_ts = read_timestamp_ns(root, "client_monotonic_ns", "timeStampNs");
+        const int64_t source_ts = std::max({packet_ts, left_ts, right_ts, head_ts});
+        if (source_ts <= 0) {
+            return false;
+        }
+
+        frame["schema_version"] = 2;
+        frame["transport"] = "pico_usb_enterprise";
+        frame["client_monotonic_ns"] = source_ts;
+        frame["host_receive_timestamp_ns"] = host_receive_timestamp_ns;
+        frame["payload_size_bytes"] = payload_size_bytes;
+        frame["devices"] = json::object();
+        if (!left.empty()) {
+            frame["devices"]["left"] = pose_device(left, left_ts);
+        }
+        if (!right.empty()) {
+            frame["devices"]["right"] = pose_device(right, right_ts);
+        }
+        if (!head.empty()) {
+            frame["devices"]["head"] = pose_device(head, head_ts);
+        }
+
+        json input_state = json::object();
+        input_state["buttons"] = json::object();
+        input_state["analogs"] = json::object();
+        input_state["axes"] = json::object();
+        input_state["validity"] = json::object();
+        add_controller_input(input_state, left, "left");
+        add_controller_input(input_state, right, "right");
+        frame["input_state"] = std::move(input_state);
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++sample_sequence_;
+            frame["client_boot_id"] = boot_id_for(source_ts);
+            frame["sample_sequence"] = sample_sequence_;
+            frame_ = std::move(frame);
+        }
+        return true;
+    }
+
+    json frame() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return frame_;
+    }
+
+private:
+    static void add_controller_input(json& input_state,
+                                     const json& controller,
+                                     const char* side) {
+        if (controller.empty()) {
+            return;
+        }
+        const std::string prefix(side);
+        auto& buttons = input_state["buttons"];
+        auto& analogs = input_state["analogs"];
+        auto& axes = input_state["axes"];
+        auto& validity = input_state["validity"];
+        buttons[prefix + "_menu"] = controller.value("menuButton", false);
+        buttons[prefix + "_primary"] = controller.value("primaryButton", false);
+        buttons[prefix + "_secondary"] = controller.value("secondaryButton", false);
+        buttons[prefix + "_axis_click"] = controller.value("axisClick", false);
+        analogs[prefix + "_trigger"] = controller.value("trigger", 0.0);
+        analogs[prefix + "_grip"] = controller.value("grip", 0.0);
+        axes[prefix + "_axis"] = {
+            controller.value("axisX", 0.0),
+            controller.value("axisY", 0.0),
+        };
+        const bool device_valid = controller.value("inputDeviceValid", true);
+        validity[prefix + "_menu"] =
+            device_valid && controller.value("menuButtonValid", true);
+        validity[prefix + "_primary"] =
+            device_valid && controller.value("primaryButtonValid", true);
+        validity[prefix + "_secondary"] =
+            device_valid && controller.value("secondaryButtonValid", true);
+        validity[prefix + "_axis_click"] =
+            device_valid && controller.value("axisClickValid", true);
+        validity[prefix + "_trigger"] =
+            device_valid && controller.value("triggerValid", true);
+        validity[prefix + "_grip"] =
+            device_valid && controller.value("gripValid", true);
+        validity[prefix + "_axis"] =
+            device_valid && controller.value("axisValid", true);
+    }
+
+    std::string boot_id_for(int64_t source_ts) {
+        if (boot_id_.empty()) {
+            boot_id_ = "enterprise_" + std::to_string(source_ts);
+        }
+        return boot_id_;
+    }
+
+    static void normalize_metadata(json& frame) {
+        if (!frame.contains("schema_version")) {
+            frame["schema_version"] = 2;
+        }
+        if (!frame.contains("transport")) {
+            frame["transport"] = "pico_usb_enterprise";
+        }
+        if (!frame.contains("devices") || !frame["devices"].is_object()) {
+            frame["devices"] = json::object();
+        }
+        const auto& devices = frame["devices"];
+        int64_t source_ts = read_timestamp_ns(frame, "client_monotonic_ns", "timestamp_ns");
+        for (const char* name : {"head", "left", "right"}) {
+            const auto it = devices.find(name);
+            if (it == devices.end() || !it->is_object()) {
+                continue;
+            }
+            source_ts = std::max(source_ts, device_pose_timestamp_ns(*it));
+        }
+        frame["client_monotonic_ns"] = source_ts;
+    }
+
+    mutable std::mutex mutex_;
+    json frame_ = json::object();
+    std::string boot_id_;
+    uint64_t sample_sequence_ = 0;
+};
+
+inline pybind11::object json_to_python(const json& value) {
+    return pybind11::module_::import("json").attr("loads")(value.dump());
+}
+
+inline pybind11::dict to_dict(const json& value) {
+    if (!value.is_object()) {
+        return pybind11::dict();
+    }
+    return json_to_python(value).cast<pybind11::dict>();
+}
+
+}  // namespace pico_telemetry_v2

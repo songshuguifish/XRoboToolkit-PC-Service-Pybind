@@ -1,13 +1,18 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/chrono.h>
 #include <pybind11/stl.h>
+#include <chrono>
+#include <atomic>
+#include <cstring>
 #include <thread>
 #include <iostream>
 #include <mutex>
 #include <sstream>
 #include <array>
+#include <algorithm>
 #include <nlohmann/json.hpp>
 #include "PXREARobotSDK.h"
+#include "telemetry_v2_cache.hpp"
 
 
 using json = nlohmann::json;
@@ -55,7 +60,23 @@ bool RightAxisClick;
 bool RightPrimaryButton;
 bool RightSecondaryButton;
 
-int64_t TimeStampNs;
+int64_t TimeStampNs = 0;
+
+// Host arrival time for the most recent complete payload. This is only a
+// transport/recorder diagnostic; pose timestamps remain device source clocks.
+int64_t HostRecvTimeNs = 0;
+
+// Per-device pose source timestamps copied from the same callback payload.
+int64_t LeftPoseTimeStampNs = 0;
+int64_t RightPoseTimeStampNs = 0;
+int64_t HeadPoseTimeStampNs = 0;
+
+// Transport diagnostics for the fixed PXREADevStateJson buffer. A missing
+// terminator means the SDK/service truncated a payload at the ABI boundary.
+std::atomic<std::uint64_t> StateJsonTruncatedCount{0};
+std::atomic<std::uint64_t> JsonParseFailureCount{0};
+std::atomic<std::uint64_t> CallbackPayloadCount{0};
+std::atomic<std::uint64_t> LastPayloadSizeBytes{0};
 
 std::mutex leftMutex;
 std::mutex rightMutex;
@@ -66,6 +87,7 @@ std::mutex rightHandMutex;
 std::mutex bodyMutex;  // Mutex for body tracking data
 std::mutex motionMutex;
 
+pico_telemetry_v2::Cache TelemetryV2;
 
 
 std::array<double, 7> stringToPoseArray(const std::string& poseStr) {
@@ -109,17 +131,70 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
     case PXREADeviceConnect:
         std::cout << "device connect\n" << (const char*)userData << status << std::endl;
         break;
-    case PXREADeviceStateJson:
+    case PXREADeviceStateJson: {
         auto& dsj = *((PXREADevStateJson*)userData);
-        
+        ++CallbackPayloadCount;
 
+        // PXREADevStateJson is a fixed-size C ABI buffer. Do not hand it to
+        // nlohmann::json as a C string until we have proved that it contains a
+        // terminating NUL; strncpy-based service code can otherwise leave an
+        // unterminated/truncated payload and trigger an out-of-bounds read.
+        const std::size_t state_json_capacity = sizeof(dsj.stateJson);
+        const void* terminator = std::memchr(dsj.stateJson, '\0', state_json_capacity);
+        if (terminator == nullptr) {
+            LastPayloadSizeBytes.store(state_json_capacity, std::memory_order_relaxed);
+            ++StateJsonTruncatedCount;
+            std::cerr << "PICO state JSON truncated: no NUL within "
+                      << state_json_capacity << " bytes\n";
+            {
+                std::lock_guard<std::mutex> lock(timestampMutex);
+                TimeStampNs = 0;
+            }
+            break;
+        }
+        const std::size_t payload_size =
+            static_cast<const char*>(terminator) - dsj.stateJson;
+        LastPayloadSizeBytes.store(payload_size, std::memory_order_relaxed);
+
+        const int64_t host_recv_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
+        // Legacy getters are independently locked caches. Mark them as being
+        // updated while this callback parses the payload. The v2 cache below is
+        // the authoritative pose path and is committed as one complete frame.
+        {
+            std::lock_guard<std::mutex> lock(timestampMutex);
+            TimeStampNs = -1;
+            HostRecvTimeNs = host_recv_ns;
+        }
+
+        bool committed = false;
         try {
-            json data = json::parse(dsj.stateJson);
+            json data = json::parse(std::string(dsj.stateJson, payload_size));
             if (data.contains("value")) {
-                auto value = json::parse(data["value"].get<std::string>());
-                if (value["Controller"].contains("left")) {
-                    auto& left = value["Controller"]["left"];
-                    {
+                json value;
+                if (data["value"].is_string()) {
+                    value = json::parse(data["value"].get<std::string>());
+                } else if (data["value"].is_object()) {
+                    value = data["value"];
+                } else {
+                    throw std::runtime_error("PICO state JSON value is neither string nor object");
+                }
+
+                // Build and publish the complete head/left/right pose frame
+                // before best-effort legacy cache decoding. Host arrival and
+                // payload size are part of the same mutex-protected snapshot.
+                committed = TelemetryV2.update(value, host_recv_ns, payload_size);
+
+                int64_t left_pose_timestamp_ns = 0;
+                int64_t right_pose_timestamp_ns = 0;
+                int64_t head_pose_timestamp_ns = 0;
+                const auto controller_it = value.find("Controller");
+                if (controller_it != value.end() && controller_it->is_object()) {
+                    const auto& controller = *controller_it;
+                    if (controller.contains("left")) {
+                        auto& left = controller["left"];
+                        left_pose_timestamp_ns = pico_telemetry_v2::device_pose_timestamp_ns(left);
                         std::lock_guard<std::mutex> lock(leftMutex);
                         LeftControllerPose = stringToPoseArray(left["pose"].get<std::string>());
                         LeftTrigger = left["trigger"].get<double>();
@@ -130,11 +205,14 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         LeftAxisClick = left["axisClick"].get<bool>();
                         LeftPrimaryButton = left["primaryButton"].get<bool>();
                         LeftSecondaryButton = left["secondaryButton"].get<bool>();
+                        LeftPoseTimeStampNs = left_pose_timestamp_ns;
+                    } else {
+                        std::lock_guard<std::mutex> lock(leftMutex);
+                        LeftPoseTimeStampNs = 0;
                     }
-                }
-                if (value["Controller"].contains("right")) {
-                    auto& right = value["Controller"]["right"];
-                    {
+                    if (controller.contains("right")) {
+                        auto& right = controller["right"];
+                        right_pose_timestamp_ns = pico_telemetry_v2::device_pose_timestamp_ns(right);
                         std::lock_guard<std::mutex> lock(rightMutex);
                         RightControllerPose = stringToPoseArray(right["pose"].get<std::string>());
                         RightTrigger = right["trigger"].get<double>();
@@ -145,127 +223,138 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                         RightAxisClick = right["axisClick"].get<bool>();
                         RightPrimaryButton = right["primaryButton"].get<bool>();
                         RightSecondaryButton = right["secondaryButton"].get<bool>();
+                        RightPoseTimeStampNs = right_pose_timestamp_ns;
+                    } else {
+                        std::lock_guard<std::mutex> lock(rightMutex);
+                        RightPoseTimeStampNs = 0;
                     }
+                } else {
+                    std::lock_guard<std::mutex> left_lock(leftMutex);
+                    std::lock_guard<std::mutex> right_lock(rightMutex);
+                    LeftPoseTimeStampNs = 0;
+                    RightPoseTimeStampNs = 0;
                 }
+
                 if (value.contains("Head")) {
                     auto& headset = value["Head"];
-                    {
-                        std::lock_guard<std::mutex> lock(headsetPoseMutex);
-                        HeadsetPose = stringToPoseArray(headset["pose"].get<std::string>());
-                    }
+                    head_pose_timestamp_ns = pico_telemetry_v2::device_pose_timestamp_ns(headset);
+                    std::lock_guard<std::mutex> lock(headsetPoseMutex);
+                    HeadsetPose = stringToPoseArray(headset["pose"].get<std::string>());
+                    HeadPoseTimeStampNs = head_pose_timestamp_ns;
+                } else {
+                    std::lock_guard<std::mutex> lock(headsetPoseMutex);
+                    HeadPoseTimeStampNs = 0;
                 }
-                if (value.contains("timeStampNs")) {
+
+                int64_t packet_timestamp_ns =
+                    pico_telemetry_v2::read_timestamp_ns(value, "client_monotonic_ns", "timeStampNs");
+                packet_timestamp_ns = std::max({
+                    packet_timestamp_ns,
+                    left_pose_timestamp_ns,
+                    right_pose_timestamp_ns,
+                    head_pose_timestamp_ns,
+                });
+                {
                     std::lock_guard<std::mutex> lock(timestampMutex);
-                    TimeStampNs = value["timeStampNs"].get<int64_t>();
+                    TimeStampNs = packet_timestamp_ns;
                 }
-                if (value["Hand"].contains("leftHand")) {
-                    auto& leftHand = value["Hand"]["leftHand"];
-                    {
+
+                // The remaining legacy caches are kept for API compatibility.
+                if (value.contains("Hand") && value["Hand"].is_object()) {
+                    auto& hands = value["Hand"];
+                    if (hands.contains("leftHand")) {
+                        auto& leftHand = hands["leftHand"];
                         std::lock_guard<std::mutex> lock(leftHandMutex);
-                        
                         LeftHandScale = leftHand["scale"].get<double>();
                         LeftHandIsActive = leftHand["isActive"].get<int>();
                         for (int i = 0; i < 26; i++) {
-                            LeftHandTrackingState[i] = stringToPoseArray(leftHand["HandJointLocations"][i]["p"].get<std::string>());
+                            LeftHandTrackingState[i] = stringToPoseArray(
+                                leftHand["HandJointLocations"][i]["p"].get<std::string>());
                         }
                     }
-                }
-                if (value["Hand"].contains("rightHand")) {
-                    auto& rightHand = value["Hand"]["rightHand"];
-                    {
+                    if (hands.contains("rightHand")) {
+                        auto& rightHand = hands["rightHand"];
                         std::lock_guard<std::mutex> lock(rightHandMutex);
                         RightHandScale = rightHand["scale"].get<double>();
                         RightHandIsActive = rightHand["isActive"].get<int>();
                         for (int i = 0; i < 26; i++) {
-                            RightHandTrackingState[i] = stringToPoseArray(rightHand["HandJointLocations"][i]["p"].get<std::string>());
+                            RightHandTrackingState[i] = stringToPoseArray(
+                                rightHand["HandJointLocations"][i]["p"].get<std::string>());
                         }
                     }
                 }
-                // Parse Body data for whole body motion capture
+
+                // Preserve the existing body and motion tracker compatibility
+                // getters. They are not part of the pose snapshot contract.
                 if (value.contains("Body")) {
                     auto& body = value["Body"];
-                    {
-                        std::lock_guard<std::mutex> lock(bodyMutex);
-                        
-                        if (body.contains("timeStampNs")) {
-                            BodyTimeStampNs = body["timeStampNs"].get<int64_t>();
-                        }
-                        
-                        if (body.contains("joints") && body["joints"].is_array()) {
-                            auto joints = body["joints"];
-                            int jointCount = std::min(static_cast<int>(joints.size()), 24);
-                            
-                            for (int i = 0; i < jointCount; i++) {
-                                auto& joint = joints[i];
-                                
-                                // Parse pose (position and rotation)
-                                if (joint.contains("p")) {
-                                    BodyJointsPose[i] = stringToPoseArray(joint["p"].get<std::string>());
-                                }
-                                
-                                // Parse velocity and angular velocity
-                                if (joint.contains("va")) {
-                                    BodyJointsVelocity[i] = stringToVelocityArray(joint["va"].get<std::string>());
-                                }
-                                
-                                // Parse acceleration and angular acceleration
-                                if (joint.contains("wva")) {
-                                    BodyJointsAcceleration[i] = stringToVelocityArray(joint["wva"].get<std::string>());
-                                }
-                                
-                                // Parse IMU timestamp
-                                if (joint.contains("t")) {
-                                    BodyJointsTimestamp[i] = joint["t"].get<int64_t>();
-                                }
+                    std::lock_guard<std::mutex> lock(bodyMutex);
+                    if (body.contains("timeStampNs")) {
+                        BodyTimeStampNs = body["timeStampNs"].get<int64_t>();
+                    }
+                    if (body.contains("joints") && body["joints"].is_array()) {
+                        const auto& joints = body["joints"];
+                        const int joint_count = std::min(static_cast<int>(joints.size()), 24);
+                        for (int i = 0; i < joint_count; i++) {
+                            const auto& joint = joints[i];
+                            if (joint.contains("p")) {
+                                BodyJointsPose[i] = stringToPoseArray(joint["p"].get<std::string>());
                             }
-                            
-                            BodyDataAvailable = true;
+                            if (joint.contains("va")) {
+                                BodyJointsVelocity[i] = stringToVelocityArray(joint["va"].get<std::string>());
+                            }
+                            if (joint.contains("wva")) {
+                                BodyJointsAcceleration[i] = stringToVelocityArray(joint["wva"].get<std::string>());
+                            }
+                            if (joint.contains("t")) {
+                                BodyJointsTimestamp[i] = joint["t"].get<int64_t>();
+                            }
                         }
+                        BodyDataAvailable = true;
                     }
                 }
-                //parse individual tracker data
                 if (value.contains("Motion")) {
                     auto& motion = value["Motion"];
-                    {
-                        std::lock_guard<std::mutex> lock(motionMutex);
-                        if (motion.contains("timeStampNs")) {
-                            MotionTimeStampNs = motion["timeStampNs"].get<int64_t>();
-                        }
-                        if (motion.contains("joints") && motion["joints"].is_array()) {
-                            auto joints = motion["joints"];
-                            NumMotionDataAvailable = std::min(static_cast<int>(joints.size()), 3);
-
-                            for (int i = 0; i < NumMotionDataAvailable; i++) {
-                                auto& joint = joints[i];
-
-                                // Parse pose (position and rotation)
-                                if (joint.contains("p")) {
-                                    MotionTrackerPose[i] = stringToPoseArray(joint["p"].get<std::string>());
-                                }
-
-                                // Parse velocity and angular velocity
-                                if (joint.contains("va")) {
-                                    MotionTrackerVelocity[i] = stringToVelocityArray(joint["va"].get<std::string>());
-                                }
-
-                                // Parse acceleration and angular acceleration
-                                if (joint.contains("wva")) {
-                                    MotionTrackerAcceleration[i] = stringToVelocityArray(joint["wva"].get<std::string>());
-                                }
-
-                                if (joint.contains("sn")) {
-                                    MotionTrackerSerialNumbers[i] = joint["sn"].get<std::string>();
-                                }
+                    std::lock_guard<std::mutex> lock(motionMutex);
+                    if (motion.contains("timeStampNs")) {
+                        MotionTimeStampNs = motion["timeStampNs"].get<int64_t>();
+                    }
+                    if (motion.contains("joints") && motion["joints"].is_array()) {
+                        const auto& joints = motion["joints"];
+                        NumMotionDataAvailable = std::min(static_cast<int>(joints.size()), 3);
+                        for (int i = 0; i < NumMotionDataAvailable; i++) {
+                            const auto& joint = joints[i];
+                            if (joint.contains("p")) {
+                                MotionTrackerPose[i] = stringToPoseArray(joint["p"].get<std::string>());
                             }
-
+                            if (joint.contains("va")) {
+                                MotionTrackerVelocity[i] = stringToVelocityArray(joint["va"].get<std::string>());
+                            }
+                            if (joint.contains("wva")) {
+                                MotionTrackerAcceleration[i] = stringToVelocityArray(joint["wva"].get<std::string>());
+                            }
+                            if (joint.contains("sn")) {
+                                MotionTrackerSerialNumbers[i] = joint["sn"].get<std::string>();
+                            }
                         }
                     }
                 }
+                committed = true;
             }
         } catch (const json::exception& e) {
+            ++JsonParseFailureCount;
             std::cerr << "JSON parsing error: " << e.what() << std::endl;
+        } catch (const std::exception& e) {
+            ++JsonParseFailureCount;
+            std::cerr << "PICO callback error: " << e.what() << std::endl;
         }
-            break;
+
+        if (!committed) {
+            std::lock_guard<std::mutex> lock(timestampMutex);
+            TimeStampNs = 0;
+        }
+        break;
+    }
     }
 }
 
@@ -368,6 +457,46 @@ bool getRightSecondaryButton() {
 int64_t getTimeStampNs() {
     std::lock_guard<std::mutex> lock(timestampMutex);
     return TimeStampNs;
+}
+
+pybind11::dict getTrackingFrameV2() {
+    return pico_telemetry_v2::to_dict(TelemetryV2.frame());
+}
+
+int64_t getHostRecvTimeNs() {
+    std::lock_guard<std::mutex> lock(timestampMutex);
+    return HostRecvTimeNs;
+}
+
+int64_t getLeftControllerPoseTimeStampNs() {
+    std::lock_guard<std::mutex> lock(leftMutex);
+    return LeftPoseTimeStampNs;
+}
+
+int64_t getRightControllerPoseTimeStampNs() {
+    std::lock_guard<std::mutex> lock(rightMutex);
+    return RightPoseTimeStampNs;
+}
+
+int64_t getHeadPoseTimeStampNs() {
+    std::lock_guard<std::mutex> lock(headsetPoseMutex);
+    return HeadPoseTimeStampNs;
+}
+
+std::uint64_t getStateJsonTruncatedCount() {
+    return StateJsonTruncatedCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t getJsonParseFailureCount() {
+    return JsonParseFailureCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t getCallbackPayloadCount() {
+    return CallbackPayloadCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t getLastPayloadSizeBytes() {
+    return LastPayloadSizeBytes.load(std::memory_order_relaxed);
 }
 
 std::array<std::array<double, 7>, 26> getLeftHandTrackingState() {
@@ -516,6 +645,24 @@ PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("get_Y_button", &getLeftSecondaryButton, "Get the left secondary button state.");
     m.def("get_B_button", &getRightSecondaryButton, "Get the right secondary button state.");
     m.def("get_time_stamp_ns", &getTimeStampNs, "Get the timestamp in nanoseconds.");
+    m.def("get_tracking_frame_v2", &getTrackingFrameV2,
+          "Atomically get the complete head/left/right pose frame.");
+    m.def("get_host_recv_time_ns", &getHostRecvTimeNs,
+          "Get host arrival timestamp for the most recent payload.");
+    m.def("get_left_controller_pose_timestamp_ns", &getLeftControllerPoseTimeStampNs,
+          "Get left controller pose source timestamp.");
+    m.def("get_right_controller_pose_timestamp_ns", &getRightControllerPoseTimeStampNs,
+          "Get right controller pose source timestamp.");
+    m.def("get_head_pose_timestamp_ns", &getHeadPoseTimeStampNs,
+          "Get head pose source timestamp.");
+    m.def("get_state_json_truncated_count", &getStateJsonTruncatedCount,
+          "Get count of state JSON payloads truncated at the fixed ABI buffer.");
+    m.def("get_json_parse_failure_count", &getJsonParseFailureCount,
+          "Get count of state JSON parse/callback failures.");
+    m.def("get_callback_payload_count", &getCallbackPayloadCount,
+          "Get count of received state JSON callbacks.");
+    m.def("get_last_payload_size_bytes", &getLastPayloadSizeBytes,
+          "Get size of the last NUL-terminated state JSON payload.");
     m.def("get_left_hand_tracking_state", &getLeftHandTrackingState, "Get the left hand state.");
     m.def("get_right_hand_tracking_state", &getRightHandTrackingState, "Get the right hand state.");
     m.def("get_left_hand_is_active", &getLeftHandIsActive, "Get the left hand tracking quality (0 = low, 1 = high).");
