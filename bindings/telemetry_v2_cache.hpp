@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <pybind11/pybind11.h>
@@ -69,6 +72,11 @@ inline json pose_device(const json& device,
 
 class Cache {
 public:
+    static constexpr std::size_t kDefaultQueueCapacity = 4096;
+
+    explicit Cache(std::size_t queue_capacity = kDefaultQueueCapacity)
+        : queue_capacity_(std::max<std::size_t>(1, queue_capacity)) {}
+
     bool update(const json& root,
                 int64_t host_receive_timestamp_ns = 0,
                 std::size_t payload_size_bytes = 0) {
@@ -83,11 +91,8 @@ public:
             normalize_metadata(frame);
             frame["host_receive_timestamp_ns"] = host_receive_timestamp_ns;
             frame["payload_size_bytes"] = payload_size_bytes;
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++sample_sequence_;
-            frame["client_boot_id"] = boot_id_for(frame.value("client_monotonic_ns", 0));
-            frame["sample_sequence"] = sample_sequence_;
-            frame_ = std::move(frame);
+            const int64_t source_ts = frame.value("client_monotonic_ns", 0);
+            commit(std::move(frame), source_ts);
             return true;
         }
 
@@ -138,13 +143,7 @@ public:
         add_controller_input(input_state, right, "right");
         frame["input_state"] = std::move(input_state);
 
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++sample_sequence_;
-            frame["client_boot_id"] = boot_id_for(source_ts);
-            frame["sample_sequence"] = sample_sequence_;
-            frame_ = std::move(frame);
-        }
+        commit(std::move(frame), source_ts);
         return true;
     }
 
@@ -153,7 +152,68 @@ public:
         return frame_;
     }
 
+    std::vector<json> drain(std::size_t max_frames) {
+        std::vector<json> result;
+        if (max_frames == 0) {
+            return result;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::size_t count = std::min(max_frames, queue_.size());
+        result.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            result.push_back(std::move(queue_.front()));
+            queue_.pop_front();
+        }
+        return result;
+    }
+
+    json queue_stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        json result = {
+            {"capacity", queue_capacity_},
+            {"queued_frames", queue_.size()},
+            {"overflow_count", queue_overflow_count_},
+            {"total_committed", total_committed_},
+            {"oldest_sequence", 0},
+            {"newest_sequence", 0},
+        };
+        if (!queue_.empty()) {
+            result["oldest_sequence"] = queue_.front().value("sample_sequence", 0ULL);
+            result["newest_sequence"] = queue_.back().value("sample_sequence", 0ULL);
+        }
+        return result;
+    }
+
+    void set_queue_capacity(std::size_t capacity) {
+        if (capacity == 0) {
+            throw std::invalid_argument("tracking queue capacity must be positive");
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_capacity_ = capacity;
+        while (queue_.size() > queue_capacity_) {
+            queue_.pop_front();
+            ++queue_overflow_count_;
+        }
+    }
+
 private:
+    void commit(json&& frame, int64_t source_ts) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++sample_sequence_;
+        ++total_committed_;
+        frame["client_boot_id"] = boot_id_for(source_ts);
+        frame["sample_sequence"] = sample_sequence_;
+
+        if (queue_.size() >= queue_capacity_) {
+            queue_.pop_front();
+            ++queue_overflow_count_;
+        }
+        frame["queue_overflow_count"] = queue_overflow_count_;
+        frame_ = frame;
+        queue_.push_back(std::move(frame));
+    }
+
     static void add_controller_input(json& input_state,
                                      const json& controller,
                                      const char* side) {
@@ -223,8 +283,12 @@ private:
 
     mutable std::mutex mutex_;
     json frame_ = json::object();
+    std::deque<json> queue_;
+    std::size_t queue_capacity_;
     std::string boot_id_;
     uint64_t sample_sequence_ = 0;
+    uint64_t queue_overflow_count_ = 0;
+    uint64_t total_committed_ = 0;
 };
 
 inline pybind11::object json_to_python(const json& value) {

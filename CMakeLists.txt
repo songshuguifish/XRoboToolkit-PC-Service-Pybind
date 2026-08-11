@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.14)
 
 project(MyPybind11Project LANGUAGES CXX)
 
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -52,3 +54,13 @@ install(TARGETS xrobotoolkit_sdk
                                                 # You might want a Python-specific path like:
                                                 # DESTINATION lib/python${Python_VERSION_MAJOR}.${Python_VERSION_MINOR}/site-packages
 )
+
+if(BUILD_TESTING)
+  add_executable(telemetry_v2_cache_test tests/telemetry_v2_cache_test.cpp)
+  target_include_directories(telemetry_v2_cache_test PRIVATE
+      ${PROJECT_SOURCE_DIR}/bindings
+      ${PROJECT_SOURCE_DIR}/include
+  )
+  target_link_libraries(telemetry_v2_cache_test PRIVATE pybind11::embed)
+  add_test(NAME telemetry_v2_cache_test COMMAND telemetry_v2_cache_test)
+endif()

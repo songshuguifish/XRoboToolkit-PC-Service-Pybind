@@ -463,6 +463,28 @@ pybind11::dict getTrackingFrameV2() {
     return pico_telemetry_v2::to_dict(TelemetryV2.frame());
 }
 
+pybind11::list drainTrackingFramesV2(std::size_t max_frames) {
+    auto frames = TelemetryV2.drain(max_frames);
+    json batch = json::array();
+    for (auto& frame : frames) {
+        batch.push_back(std::move(frame));
+    }
+    return pico_telemetry_v2::json_to_python(batch).cast<pybind11::list>();
+}
+
+pybind11::dict getTrackingQueueStatsV2() {
+    return pico_telemetry_v2::to_dict(TelemetryV2.queue_stats());
+}
+
+void setTrackingQueueCapacityV2(std::size_t capacity) {
+    TelemetryV2.set_queue_capacity(capacity);
+}
+
+int64_t getHostSteadyTimeNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 int64_t getHostRecvTimeNs() {
     std::lock_guard<std::mutex> lock(timestampMutex);
     return HostRecvTimeNs;
@@ -647,6 +669,16 @@ PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("get_time_stamp_ns", &getTimeStampNs, "Get the timestamp in nanoseconds.");
     m.def("get_tracking_frame_v2", &getTrackingFrameV2,
           "Atomically get the complete head/left/right pose frame.");
+    m.def("drain_tracking_frames_v2", &drainTrackingFramesV2,
+          pybind11::arg("max_frames") = 256,
+          "Drain complete tracking frames in callback commit order.");
+    m.def("get_tracking_queue_stats_v2", &getTrackingQueueStatsV2,
+          "Get tracking callback queue capacity, backlog, and overflow counters.");
+    m.def("set_tracking_queue_capacity_v2", &setTrackingQueueCapacityV2,
+          pybind11::arg("capacity"),
+          "Set the bounded tracking callback queue capacity.");
+    m.def("get_host_steady_time_ns", &getHostSteadyTimeNs,
+          "Read the steady clock used for callback host receive timestamps.");
     m.def("get_host_recv_time_ns", &getHostRecvTimeNs,
           "Get host arrival timestamp for the most recent payload.");
     m.def("get_left_controller_pose_timestamp_ns", &getLeftControllerPoseTimeStampNs,
