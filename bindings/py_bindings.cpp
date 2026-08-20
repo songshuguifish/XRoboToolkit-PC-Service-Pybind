@@ -86,8 +86,30 @@ std::mutex leftHandMutex;
 std::mutex rightHandMutex;
 std::mutex bodyMutex;  // Mutex for body tracking data
 std::mutex motionMutex;
+std::mutex deviceIdMutex;
+std::string PicoDeviceId;
 
 pico_telemetry_v2::Cache TelemetryV2;
+
+void observeDeviceId(const char* value) {
+    if (value == nullptr || value[0] == '\0') {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(deviceIdMutex);
+    PicoDeviceId = value;
+}
+
+void clearDeviceIdIfMatching(const char* value) {
+    std::lock_guard<std::mutex> lock(deviceIdMutex);
+    if (value == nullptr || PicoDeviceId == value) {
+        PicoDeviceId.clear();
+    }
+}
+
+std::string getDeviceId() {
+    std::lock_guard<std::mutex> lock(deviceIdMutex);
+    return PicoDeviceId;
+}
 
 
 std::array<double, 7> stringToPoseArray(const std::string& poseStr) {
@@ -123,9 +145,11 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
         std::cout << "server disconnect\n" << std::endl;
         break;
     case PXREADeviceFind:
+        observeDeviceId((const char*)userData);
         std::cout << "device found\n" << (const char*)userData << std::endl;
         break;
     case PXREADeviceMissing:
+        clearDeviceIdIfMatching((const char*)userData);
         std::cout << "device missing\n" << (const char*)userData << std::endl;
         break;
     case PXREADeviceConnect:
@@ -133,6 +157,7 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
         break;
     case PXREADeviceStateJson: {
         auto& dsj = *((PXREADevStateJson*)userData);
+        observeDeviceId(dsj.devID);
         ++CallbackPayloadCount;
 
         // PXREADevStateJson is a fixed-size C ABI buffer. Do not hand it to
@@ -181,7 +206,7 @@ void OnPXREAClientCallback(void* context, PXREAClientCallbackType type, int stat
                     throw std::runtime_error("PICO state JSON value is neither string nor object");
                 }
 
-                // Build and publish the complete head/left/right pose frame
+                // Build and publish the complete head/left/right telemetry frame
                 // before best-effort legacy cache decoding. Host arrival and
                 // payload size are part of the same mutex-protected snapshot.
                 committed = TelemetryV2.update(value, host_recv_ns, payload_size);
@@ -463,6 +488,26 @@ pybind11::dict getTrackingFrameV2() {
     return pico_telemetry_v2::to_dict(TelemetryV2.frame());
 }
 
+pybind11::dict getDeviceImuV1(const char* device_name) {
+    const json frame = TelemetryV2.frame();
+    const auto devices = frame.find("devices");
+    if (devices == frame.end() || !devices->is_object()) {
+        return pybind11::dict();
+    }
+    const auto device = devices->find(device_name);
+    if (device == devices->end() || !device->is_object()) {
+        return pybind11::dict();
+    }
+    const auto imu = device->find("imu_v1");
+    return imu != device->end() && imu->is_object()
+               ? pico_telemetry_v2::to_dict(*imu)
+               : pybind11::dict();
+}
+
+pybind11::dict getHeadImuV1() { return getDeviceImuV1("head"); }
+pybind11::dict getLeftControllerImuV1() { return getDeviceImuV1("left"); }
+pybind11::dict getRightControllerImuV1() { return getDeviceImuV1("right"); }
+
 pybind11::list drainTrackingFramesV2(std::size_t max_frames) {
     auto frames = TelemetryV2.drain(max_frames);
     json batch = json::array();
@@ -648,6 +693,7 @@ int SendBytesToDeviceWrapper(const std::string& dev_id, pybind11::bytes blob) {
 
 PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("init", &init, "Initialize the PXREARobot SDK.");
+    m.def("get_device_id", &getDeviceId, "Get the active PICO device ID.");
     m.def("close", &deinit, "Deinitialize the PXREARobot SDK.");
     m.def("get_left_controller_pose", &getLeftControllerPose, "Get the left controller pose.");
     m.def("get_right_controller_pose", &getRightControllerPose, "Get the right controller pose.");
@@ -667,6 +713,12 @@ PYBIND11_MODULE(xrobotoolkit_sdk, m) {
     m.def("get_Y_button", &getLeftSecondaryButton, "Get the left secondary button state.");
     m.def("get_B_button", &getRightSecondaryButton, "Get the right secondary button state.");
     m.def("get_time_stamp_ns", &getTimeStampNs, "Get the timestamp in nanoseconds.");
+    m.def("get_head_imu_v1", &getHeadImuV1,
+          "Get the latest headset native kinematics bundle.");
+    m.def("get_left_controller_imu_v1", &getLeftControllerImuV1,
+          "Get the latest left-controller native kinematics bundle.");
+    m.def("get_right_controller_imu_v1", &getRightControllerImuV1,
+          "Get the latest right-controller native kinematics bundle.");
     m.def("get_tracking_frame_v2", &getTrackingFrameV2,
           "Atomically get the complete head/left/right pose frame.");
     m.def("drain_tracking_frames_v2", &drainTrackingFramesV2,

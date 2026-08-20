@@ -1,6 +1,6 @@
 #pragma once
 
-// Pose-only telemetry snapshot cache.
+// Atomic pose, input, and native-kinematics telemetry snapshot cache.
 //
 // The Enterprise callback delivers one JSON payload containing Head and the two
 // controllers.  This cache builds a complete frame in a local object and only
@@ -53,9 +53,18 @@ inline int64_t read_timestamp_ns(const json& object,
 }
 
 inline int64_t device_pose_timestamp_ns(const json& device) {
-    return read_timestamp_ns(device, "pose_timestamp_ns", "poseTimeStampNs") > 0
-               ? read_timestamp_ns(device, "pose_timestamp_ns", "poseTimeStampNs")
-               : read_timestamp_ns(device, "timeStampNs", "timestamp_ns");
+    const int64_t pose_ts = read_timestamp_ns(device, "pose_timestamp_ns", "poseTimeStampNs");
+    if (pose_ts > 0) {
+        return pose_ts;
+    }
+    const int64_t legacy_ts = read_timestamp_ns(device, "timeStampNs", "timestamp_ns");
+    if (legacy_ts > 0) {
+        return legacy_ts;
+    }
+    const auto imu = device.find("imu_v1");
+    return imu != device.end() && imu->is_object()
+               ? read_timestamp_ns(*imu, "pico_pose_timestamp_ns")
+               : 0;
 }
 
 inline json pose_device(const json& device,
@@ -65,8 +74,19 @@ inline json pose_device(const json& device,
     result["pose"] = device.value("pose", "0,0,0,0,0,0,1");
     result["pose_timestamp_ns"] = timestamp_ns;
     result["pose_source"] = source;
-    result["pose_confidence"] = device.value("hasPose", true) ? 1.0 : 0.0;
+    // Current Unity payloads expose the SDK's 0/1/2/3 tracking confidence as
+    // `status`.  Preserve it instead of collapsing it to the binary hasPose
+    // flag.  `confidence` is accepted for future explicit producers, while
+    // hasPose remains only as a legacy-payload fallback.
+    const double legacy_confidence = device.value("hasPose", true) ? 1.0 : 0.0;
+    result["pose_confidence"] = device.contains("confidence")
+                                    ? device.value("confidence", legacy_confidence)
+                                    : device.value("status", legacy_confidence);
     result["pose_error"] = device.value("poseError", 0.0);
+    const auto imu = device.find("imu_v1");
+    if (imu != device.end() && imu->is_object()) {
+        result["imu_v1"] = *imu;
+    }
     return result;
 }
 
