@@ -73,7 +73,7 @@ inline json pose_device(const json& device,
     json result = json::object();
     result["pose"] = device.value("pose", "0,0,0,0,0,0,1");
     result["pose_timestamp_ns"] = timestamp_ns;
-    result["pose_source"] = source;
+    result["pose_source"] = device.value("poseSource", std::string(source));
     // Current Unity payloads expose the SDK's 0/1/2/3 tracking confidence as
     // `status`.  Preserve it instead of collapsing it to the binary hasPose
     // flag.  `confidence` is accepted for future explicit producers, while
@@ -86,6 +86,19 @@ inline json pose_device(const json& device,
     const auto imu = device.find("imu_v1");
     if (imu != device.end() && imu->is_object()) {
         result["imu_v1"] = *imu;
+    }
+    // SDK 3.4 exposes an independent headset pose and IMU snapshot through
+    // Enterprise APIs. Keep these nested, versioned payloads intact while the
+    // established high-rate pose remains the primary compatibility path.
+    for (const char* key : {"sdk_pose_v1", "sdk_imu_v1", "native_pose_pair_v1"}) {
+        const auto value = device.find(key);
+        if (value != device.end() && value->is_object()) {
+            result[key] = *value;
+        }
+    }
+    const auto tob_controller_imu = device.find("tob_controller_imu_v1");
+    if (tob_controller_imu != device.end() && tob_controller_imu->is_object()) {
+        result["tob_controller_imu_v1"] = *tob_controller_imu;
     }
     return result;
 }
@@ -140,6 +153,26 @@ public:
 
         frame["schema_version"] = 2;
         frame["transport"] = "pico_usb_enterprise";
+        frame["sdk_release"] = root.value("sdk_release", "");
+        frame["sdk_package_version"] = root.value("sdk_package_version", "");
+        const auto tracking_origin = root.find("tracking_origin_v1");
+        if (tracking_origin != root.end() && tracking_origin->is_object()) {
+            frame["tracking_origin_v1"] = *tracking_origin;
+        }
+        const auto large_space = root.find("large_space_v1");
+        if (large_space != root.end() && large_space->is_object()) {
+            frame["large_space_v1"] = *large_space;
+        }
+        const auto aruco_status = root.find("aruco_marker_status_v1");
+        if (aruco_status != root.end() && aruco_status->is_object()) {
+            frame["aruco_marker_status_v1"] = *aruco_status;
+        }
+        // Marker callbacks are sparse events. Unity attaches one callback to one tracking
+        // packet instead of repeating the complete marker array at the pose rate.
+        const auto aruco_markers = root.find("aruco_markers_v1");
+        if (aruco_markers != root.end() && aruco_markers->is_object()) {
+            frame["aruco_markers_v1"] = *aruco_markers;
+        }
         frame["client_monotonic_ns"] = source_ts;
         frame["host_receive_timestamp_ns"] = host_receive_timestamp_ns;
         frame["payload_size_bytes"] = payload_size_bytes;
