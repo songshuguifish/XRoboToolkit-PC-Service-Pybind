@@ -69,11 +69,31 @@ inline int64_t device_pose_timestamp_ns(const json& device) {
 
 inline json pose_device(const json& device,
                         int64_t timestamp_ns,
+                        int schema_version = 2,
+                        bool require_explicit_validity = false,
                         const char* source = "enterprise_pose") {
     json result = json::object();
     result["pose"] = device.value("pose", "0,0,0,0,0,0,1");
     result["pose_timestamp_ns"] = timestamp_ns;
     result["pose_source"] = device.value("poseSource", std::string(source));
+    const bool has_snake_valid = device.contains("pose_valid") &&
+                                 device["pose_valid"].is_boolean();
+    const bool has_camel_valid = device.contains("poseValid") &&
+                                 device["poseValid"].is_boolean();
+    const bool explicit_valid = has_snake_valid
+                                    ? device["pose_valid"].get<bool>()
+                                    : (has_camel_valid
+                                           ? device["poseValid"].get<bool>()
+                                           : false);
+    // Schema 3 is an explicit-validity contract. Missing validity fails closed for
+    // controller hands; schema 2 remains available for offline legacy recordings.
+    result["pose_valid"] = (has_snake_valid || has_camel_valid)
+                               ? explicit_valid
+                               : ((!require_explicit_validity || schema_version < 3) &&
+                                  device.value("hasPose", schema_version < 3));
+    result["pose_fresh"] = device.contains("pose_fresh")
+                               ? device.value("pose_fresh", false)
+                               : device.value("poseFresh", false);
     // Current Unity payloads expose the SDK's 0/1/2/3 tracking confidence as
     // `status`.  Preserve it instead of collapsing it to the binary hasPose
     // flag.  `confidence` is accepted for future explicit producers, while
@@ -117,9 +137,13 @@ public:
 
         // A future producer may already provide telemetry_v2. Keep it intact,
         // while ensuring the metadata needed by the recorder is present.
-        const auto telemetry = root.find("telemetry_v2");
+        auto telemetry = root.find("telemetry_v3");
+        if (telemetry == root.end()) {
+            telemetry = root.find("telemetry_v2");
+        }
         if (telemetry != root.end() && telemetry->is_object() &&
-            telemetry->value("schema_version", 0) == 2) {
+            telemetry->value("schema_version", 0) >= 2 &&
+            telemetry->value("schema_version", 0) <= 3) {
             frame = *telemetry;
             normalize_metadata(frame);
             frame["host_receive_timestamp_ns"] = host_receive_timestamp_ns;
@@ -151,7 +175,8 @@ public:
             return false;
         }
 
-        frame["schema_version"] = 2;
+        const int schema_version = root.value("schema_version", 2);
+        frame["schema_version"] = schema_version;
         frame["transport"] = "pico_usb_enterprise";
         frame["sdk_release"] = root.value("sdk_release", "");
         frame["sdk_package_version"] = root.value("sdk_package_version", "");
@@ -176,15 +201,39 @@ public:
         frame["client_monotonic_ns"] = source_ts;
         frame["host_receive_timestamp_ns"] = host_receive_timestamp_ns;
         frame["payload_size_bytes"] = payload_size_bytes;
+        frame["controller_pose_backend"] =
+            root.value("controller_pose_backend", "");
+        frame["controller_predict_time_ns"] =
+            read_timestamp_ns(root, "controller_predict_time_ns");
+        frame["controller_fallback_enabled"] =
+            root.value("controller_fallback_enabled", schema_version < 3);
+        frame["controller_native_call_count"] =
+            root.value("controller_native_call_count", 0ULL);
+        frame["controller_fallback_call_count"] =
+            root.value("controller_fallback_call_count", 0ULL);
+        frame["controller_pose_api_latency_ns"] =
+            read_timestamp_ns(root, "controller_pose_api_latency_ns");
+        frame["controller_poll_rate_hz"] = root.value("controller_poll_rate_hz", 0);
+        frame["controller_pose_api_call_count"] =
+            root.value("controller_pose_api_call_count", 0ULL);
+        frame["controller_pose_api_error_count"] =
+            root.value("controller_pose_api_error_count", 0ULL);
+        frame["active_input_device"] = root.contains("active_input_device")
+                                             ? root.value("active_input_device", -1)
+                                             : root.value("Input", -1);
+        frame["predict_time_ns"] = frame["controller_predict_time_ns"];
         frame["devices"] = json::object();
         if (!left.empty()) {
-            frame["devices"]["left"] = pose_device(left, left_ts);
+            frame["devices"]["left"] = pose_device(
+                left, left_ts, schema_version, schema_version >= 3);
         }
         if (!right.empty()) {
-            frame["devices"]["right"] = pose_device(right, right_ts);
+            frame["devices"]["right"] = pose_device(
+                right, right_ts, schema_version, schema_version >= 3);
         }
         if (!head.empty()) {
-            frame["devices"]["head"] = pose_device(head, head_ts);
+            frame["devices"]["head"] = pose_device(
+                head, head_ts, schema_version, false);
         }
 
         json input_state = json::object();
